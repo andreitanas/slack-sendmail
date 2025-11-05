@@ -1,0 +1,6 @@
+# Slack Sendmail Configuration
+# Copy this file to ~/.config/slack-sendmail/config or /etc/slack-sendmail/config
+
+# Your Slack webhook URL
+# Get this from: https://api.slack.com/messaging/webhooks
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""
+Sendmail replacement that sends notifications to Slack via webhook.
+Compatible with standard sendmail command-line interface.
+"""
+
+import sys
+import json
+import os
+import argparse
+import re
+from email import policy
+from email.parser import BytesParser
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
+from pathlib import Path
+
+
+class SlackSendmail:
+    def __init__(self):
+        self.webhook_url = self._get_webhook_url()
+
+    def _get_webhook_url(self):
+        """Get Slack webhook URL from environment or config file."""
+        # Try environment variable first
+        webhook = os.environ.get('SLACK_WEBHOOK_URL')
+        if webhook:
+            return webhook
+
+        # Try config file
+        config_paths = [
+            Path.home() / '.config' / 'slack-sendmail' / 'config',
+            Path('/etc/slack-sendmail/config')
+        ]
+
+        for config_path in config_paths:
+            if config_path.exists():
+                try:
+                    with open(config_path) as f:
+                        for line in f:
+                            line = line.strip()
+                            if line and not line.startswith('#'):
+                                if line.startswith('SLACK_WEBHOOK_URL='):
+                                    return line.split('=', 1)[1].strip().strip('"\'')
+                except Exception as e:
+                    print(f"Warning: Error reading config from {config_path}: {e}", file=sys.stderr)
+
+        return None
+
+    def parse_email(self, email_data):
+        """Parse email from stdin."""
+        try:
+            msg = BytesParser(policy=policy.default).parsebytes(email_data)
+
+            subject = msg.get('Subject', '(no subject)')
+            from_addr = msg.get('From', '(unknown sender)')
+            to_addr = msg.get('To', '(unknown recipient)')
+
+            # Get body - prefer plain text
+            body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    if part.get_content_type() == 'text/plain':
+                        body = part.get_content()
+                        break
+                if not body:  # Fallback to any text
+                    for part in msg.walk():
+                        if 'text' in part.get_content_type():
+                            body = part.get_content()
+                            break
+            else:
+                body = msg.get_content()
+
+            return {
+                'subject': subject,
+                'from': from_addr,
+                'to': to_addr,
+                'body': body.strip() if body else ""
+            }
+        except Exception as e:
+            print(f"Error parsing email: {e}", file=sys.stderr)
+            # Fallback: treat entire input as body
+            return {
+                'subject': '(no subject)',
+                'from': '(unknown sender)',
+                'to': '(unknown recipient)',
+                'body': email_data.decode('utf-8', errors='replace')
+            }
+
+    def format_slack_message(self, parsed_email):
+        """Format email data as Slack message."""
+        # Create a nice formatted message for Slack
+        blocks = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": parsed_email['subject']
+                }
+            },
+            {
+                "type": "section",
+                "fields": [
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*From:*\n{parsed_email['from']}"
+                    },
+                    {
+                        "type": "mrkdwn",
+                        "text": f"*To:*\n{parsed_email['to']}"
+                    }
+                ]
+            }
+        ]
+
+        # Add body if present
+        if parsed_email['body']:
+            # Slack has a 3000 char limit for text blocks
+            body = parsed_email['body']
+            if len(body) > 2900:
+                body = body[:2900] + "\n\n...(truncated)"
+
+            blocks.append({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"```\n{body}\n```"
+                }
+            })
+
+        return {"blocks": blocks}
+
+    def send_to_slack(self, message):
+        """Send message to Slack webhook."""
+        if not self.webhook_url:
+            print("Error: No Slack webhook URL configured.", file=sys.stderr)
+            print("Set SLACK_WEBHOOK_URL environment variable or create config file.", file=sys.stderr)
+            print("Config file locations:", file=sys.stderr)
+            print("  - ~/.config/slack-sendmail/config", file=sys.stderr)
+            print("  - /etc/slack-sendmail/config", file=sys.stderr)
+            return False
+
+        try:
+            data = json.dumps(message).encode('utf-8')
+            req = Request(
+                self.webhook_url,
+                data=data,
+                headers={'Content-Type': 'application/json'}
+            )
+
+            with urlopen(req, timeout=10) as response:
+                if response.status == 200:
+                    return True
+                else:
+                    print(f"Error: Slack webhook returned status {response.status}", file=sys.stderr)
+                    return False
+
+        except HTTPError as e:
+            print(f"Error: HTTP {e.code} - {e.reason}", file=sys.stderr)
+            return False
+        except URLError as e:
+            print(f"Error: Failed to reach Slack webhook - {e.reason}", file=sys.stderr)
+            return False
+        except Exception as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return False
+
+    def run(self, recipients=None):
+        """Main execution flow."""
+        # Read email from stdin
+        email_data = sys.stdin.buffer.read()
+
+        if not email_data:
+            print("Error: No input received", file=sys.stderr)
+            return 1
+
+        # Parse email
+        parsed = self.parse_email(email_data)
+
+        # If recipients provided via command line, override To header
+        if recipients:
+            parsed['to'] = ', '.join(recipients)
+
+        # Format for Slack
+        slack_message = self.format_slack_message(parsed)
+
+        # Send to Slack
+        success = self.send_to_slack(slack_message)
+
+        return 0 if success else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Sendmail replacement that sends to Slack',
+        usage='%(prog)s [-t] [-f sender] [-i] [recipient ...]'
+    )
+    parser.add_argument('-t', action='store_true',
+                       help='Extract recipients from message headers')
+    parser.add_argument('-f', dest='sender', metavar='sender',
+                       help='Set the sender address (ignored, for compatibility)')
+    parser.add_argument('-i', action='store_true',
+                       help='Ignore dots in message (ignored, for compatibility)')
+    parser.add_argument('recipients', nargs='*',
+                       help='Recipient addresses')
+
+    args = parser.parse_args()
+
+    # Recipients from command line (unless -t is specified to use headers only)
+    recipients = None if args.t else args.recipients
+
+    sendmail = SlackSendmail()
+    sys.exit(sendmail.run(recipients))
+
+
+if __name__ == '__main__':
+    main()

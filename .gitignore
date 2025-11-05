@@ -1,0 +1,6 @@
+# Local config files (should not be committed)
+config
+
+# Python cache
+__pycache__/
+*.pyc
