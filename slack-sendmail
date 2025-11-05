@@ -52,9 +52,9 @@ class SlackSendmail:
         try:
             msg = BytesParser(policy=policy.default).parsebytes(email_data)
 
-            subject = msg.get('Subject', '(no subject)')
-            from_addr = msg.get('From', '(unknown sender)')
-            to_addr = msg.get('To', '(unknown recipient)')
+            subject = msg.get('Subject', '')
+            from_addr = msg.get('From', '')
+            to_addr = msg.get('To', '')
 
             # Get body - prefer plain text
             body = ""
@@ -81,37 +81,46 @@ class SlackSendmail:
             print(f"Error parsing email: {e}", file=sys.stderr)
             # Fallback: treat entire input as body
             return {
-                'subject': '(no subject)',
-                'from': '(unknown sender)',
-                'to': '(unknown recipient)',
+                'subject': '',
+                'from': '',
+                'to': '',
                 'body': email_data.decode('utf-8', errors='replace')
             }
 
     def format_slack_message(self, parsed_email):
         """Format email data as Slack message."""
         # Create a nice formatted message for Slack
-        blocks = [
-            {
+        blocks = []
+
+        # Add subject header if present
+        if parsed_email['subject']:
+            blocks.append({
                 "type": "header",
                 "text": {
                     "type": "plain_text",
                     "text": parsed_email['subject']
                 }
-            },
-            {
+            })
+
+        # Build fields section with only available fields
+        fields = []
+        if parsed_email['from']:
+            fields.append({
+                "type": "mrkdwn",
+                "text": f"*From:*\n{parsed_email['from']}"
+            })
+        if parsed_email['to']:
+            fields.append({
+                "type": "mrkdwn",
+                "text": f"*To:*\n{parsed_email['to']}"
+            })
+
+        # Add fields section if we have any fields
+        if fields:
+            blocks.append({
                 "type": "section",
-                "fields": [
-                    {
-                        "type": "mrkdwn",
-                        "text": f"*From:*\n{parsed_email['from']}"
-                    },
-                    {
-                        "type": "mrkdwn",
-                        "text": f"*To:*\n{parsed_email['to']}"
-                    }
-                ]
-            }
-        ]
+                "fields": fields
+            })
 
         # Add body if present
         if parsed_email['body']:
